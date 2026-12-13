@@ -7,9 +7,8 @@ from http import HTTPStatus
 
 import pytest
 import requests
-import vk_api
-
 import tests.check_utils as check_utils
+import vk_api
 
 old_sleep = time.sleep
 
