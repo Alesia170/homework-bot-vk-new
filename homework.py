@@ -8,20 +8,15 @@ from http import HTTPStatus
 import requests
 import vk_api
 from dotenv import load_dotenv
-from requests.exceptions import HTTPError, RequestException
+from requests.exceptions import RequestException
 
 from constants import ENDPOINT, HOMEWORK_VERDICTS, RETRY_PERIOD
+from exceptions import (
+    MissingEnvironmentVariableError,
+    UnexpectedStatusCodeError,
+)
 
 load_dotenv()
-
-logging.basicConfig(
-    level=logging.DEBUG,
-    handlers=[
-        logging.FileHandler('homework.log', mode='a'),
-        logging.StreamHandler(sys.stdout),
-    ],
-    format='%(asctime)s, %(levelname)s, %(message)s, %(name)s',
-)
 
 PRACTICUM_TOKEN = os.getenv('PRACTICUM_TOKEN')
 VK_TOKEN = os.getenv('VK_TOKEN')
@@ -38,78 +33,92 @@ def check_tokens():
         'PRACTICUM_TOKEN': PRACTICUM_TOKEN,
     }
 
+    missing_tokens = []
+
     for name, value in tokens.items():
         if not value:
-            logging.critical(
-                f'Отсутствует обязательная переменная окружения: {name}.'
-                'Программа принудительно остановлена.'
-            )
-            sys.exit(1)
+            missing_tokens.append(name)
+
+    if missing_tokens:
+        message = (
+            f'Отсутствуют обязательные переменные: {", ".join(missing_tokens)}'
+        )
+        logging.critical(message)
+        raise MissingEnvironmentVariableError(message)
 
 
 def send_message(vk, message):
-    """Метод отвечает за отправку сообщения VK."""
+    """Отправляет сообщения VK."""
     try:
+        logging.debug('Отправка сообщения в VK')
         vk.messages.send(
             user_id=VK_USER_ID,
             message=message,
             random_id=random.randint(0, 100000),
         )
         logging.debug(f'Бот отправил сообщение: {message}')
-    except Exception as error:
+        return True
+    except (vk_api.exceptions.ApiError, RequestException) as error:
         logging.error(f'Сбой при отправке сообщения в VK: {error}')
-        raise
+        return False
 
 
 def get_api_answer(timestamp):
-    """Метод отвечает за получение данных от API."""
+    """Получает данные от API."""
     payload = {'from_date': timestamp}
+    request_params = {'url': ENDPOINT, 'headers': HEADERS, 'params': payload}
     try:
-        response = requests.get(ENDPOINT, headers=HEADERS, params=payload)
+        logging.debug(
+            'Начало запроса на получение данных от API: '
+            'URL={url}, параметры={params}'.format(**request_params)
+        )
+        response = requests.get(**request_params)
 
     except RequestException as error:
-        message = f'Сбой при обращении к API: {error}'
-        logging.error(message)
-        raise RuntimeError(message)
+        raise ConnectionError(f'Сбой при обращении к API: {error}')
 
     if response.status_code != HTTPStatus.OK:
-        raise HTTPError(
-            'Сбой в работе программы: '
-            f'Эндпоинт {ENDPOINT} недоступен. '
-            f'Код ответа API: {response.status_code}'
+        raise UnexpectedStatusCodeError(
+            f'Эндпоинт {ENDPOINT} вернул неожиданный '
+            f'код ответа: {response.status_code}'
         )
     return response.json()
 
 
 def check_response(response):
     """Проверяет, соответствует ли полученный ответ ожидаемой структуре."""
-    try:
-        if not isinstance(response, dict):
-            raise TypeError('Ответ API должен быть словарем')
+    if not isinstance(response, dict):
+        raise TypeError(
+            f'Ожидался словарь, а получили {type(response).__name__}'
+        )
 
-        if not all(('homeworks' in response, 'current_date' in response)):
-            raise KeyError(
-                'Ответ API должен содержать ключи homeworks и current_date'
-            )
+    if 'homeworks' not in response:
+        raise KeyError('Ответ API должен содержать ключ homeworks')
 
-        homeworks = response.get('homeworks')
-        current_date = response.get('current_date')
+    homeworks = response.get('homeworks')
+    current_date = response.get('current_date')
 
-        if not isinstance(homeworks, list):
-            raise TypeError('Значение ключа должно быть списком')
+    if not isinstance(homeworks, list):
+        raise TypeError(
+            f'Ожидался список, а получили {type(homeworks).__name__}'
+        )
 
-        if not isinstance(current_date, int):
-            raise TypeError('Значение ключа должно быть целым числом')
-
-    except (TypeError, KeyError) as error:
-        logging.error(f'Некорректный ответ API: {error}')
-        raise
+    if 'current_date' not in response:
+        logging.warning('Ответ API должен содержать ключ current_date')
+    elif not isinstance(current_date, int):
+        logging.warning(
+            f'Ожидалось целое число, а получили {type(current_date).__name__}'
+        )
 
     return homeworks
 
 
 def parse_status(homework):
     """Формирует сообщение о статусе домашней работы."""
+    if not isinstance(homework, dict):
+        raise TypeError(
+            f'Ожидался словарь, а получили {type(homework).__name__}'
+        )
     if 'homework_name' not in homework:
         raise KeyError('В ответе API нет ключа homework_name')
 
@@ -138,33 +147,40 @@ def main():
     last_error = None
 
     while True:
-
         try:
             response = get_api_answer(timestamp)
             homeworks = check_response(response)
 
             if homeworks:
                 message = parse_status(homeworks[0])
-                send_message(vk, message)
+                if send_message(vk, message):
+                    current_date = response.get('current_date', timestamp)
+                    if isinstance(current_date, int):
+                        timestamp = current_date
             else:
                 logging.debug('Отсутствие в ответе новых статусов')
-
-            timestamp = response['current_date']
 
         except Exception as error:
             message = f'Сбой в работе программы: {error}'
             logging.error(message)
 
-            if message != last_error:
-                try:
-                    send_message(vk, message)
-                    last_error = message
-                except Exception:
-                    logging.exception('Не удалось отправить уведомление')
+            if message != last_error and send_message(vk, message):
+                last_error = message
 
         finally:
             time.sleep(RETRY_PERIOD)
 
 
 if __name__ == '__main__':
-    main()
+    logging.basicConfig(
+        level=logging.DEBUG,
+        handlers=[
+            logging.FileHandler('homework.log', mode='a'),
+            logging.StreamHandler(sys.stdout),
+        ],
+        format='%(asctime)s, %(levelname)s, %(message)s, %(name)s',
+    )
+    try:
+        main()
+    except MissingEnvironmentVariableError:
+        sys.exit(1)
